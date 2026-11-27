@@ -1,18 +1,21 @@
-
+ 
 import math
+import struct
 import sys
+import wave
 from colorama import just_fix_windows_console
 
 just_fix_windows_console()
 
-REQUIRED = ("count", "phase", "amplitude", "rate", "freq")
+REQUIRED = ("count", "phase", "amplitude", "rate", "freq", "offset")
 
 LABELS = {
     "count": "count: Количество отсчётов",
     "phase": "phase: Начальная фаза (°)",
     "amplitude": "amplitude: Амплитуда",
     "rate": "rate: Частота дискретизации (Гц)",
-    "freq": "freq: Частота сигнала (Гц)"
+    "freq": "freq: Частота сигнала (Гц)",
+    "offset": "offset: Смещение сигнала",
 }
 
 COLOR = sys.stdout.isatty()
@@ -22,7 +25,8 @@ def harmgen(count:int,
             phase:int|float,
             amplitude:int|float,
             rate:int,
-            freq:int|float) -> list[float]:
+            freq:int|float,
+            offset:int|float) -> list:
 
     if rate <= 0:
         raise ValueError("rate must be positive")
@@ -34,6 +38,8 @@ def harmgen(count:int,
         raise ValueError("amplitude must be finite")
     if not math.isfinite(freq) or not 0 <= freq < rate/2:
         raise ValueError("frequency exceeds Nyquist limit")
+    if not math.isfinite(offset):
+        raise ValueError("offset must be finite")
 
     if isinstance(freq, int):
         freq_num, freq_den = freq, 1
@@ -44,17 +50,86 @@ def harmgen(count:int,
     cycle_den = rate * freq_den
 
     return [
-        amplitude * math.sin(math.remainder(
-            math.tau * ((freq_num * time) % cycle_den / cycle_den) + phase_rad,
-            math.tau
-        )) + amplitude
-        for time in range(count)
-    ]
+         amplitude * math.sin(
+             math.tau * ((freq_num * time) % cycle_den) / cycle_den + phase_rad
+         ) + offset
+         for time in range(count)
+     ]
 
 
 def convsignal(signal:list[float]) -> list[int]:
-    return [min(4095, max(0, round(value))) for value in signal]
+    return [round(value) for value in signal]
 
+def read_wav_samples(path: str) -> tuple[list[float], float, int]:
+    with wave.open(path, "rb") as wav:
+        channels = wav.getnchannels()
+        width = wav.getsampwidth()
+        framerate = wav.getframerate()
+        nframes = wav.getnframes()
+        raw = wav.readframes(nframes)
+
+    if width == 1:
+        samples = [b - 128 for b in raw]
+        max_value = 128.0
+    elif width == 2:
+        samples = list(struct.unpack(f"<{len(raw) // 2}h", raw))
+        max_value = 32768.0
+    elif width == 3:
+        samples = []
+        for i in range(0, len(raw), 3):
+            value = raw[i] | (raw[i + 1] << 8) | (raw[i + 2] << 16)
+            if value & 0x800000:
+                value -= 0x1000000
+            samples.append(value)
+        max_value = 8388608.0
+    elif width == 4:
+        samples = list(struct.unpack(f"<{len(raw) // 4}i", raw))
+        max_value = 2147483648.0
+    else:
+        raise ValueError(f"Неподдерживаемая разрядность: {width * 8} бит")
+
+    if channels > 1:
+        samples = [
+            sum(samples[i:i + channels]) / channels
+            for i in range(0, len(samples), channels)
+        ]
+
+    return samples, max_value, framerate
+
+
+def audio_to_signal(input_path: str,
+                    output_path: str,
+                    mode: str,
+                    output_format: str) -> None:
+
+    if mode not in ("w", "a"):
+        error("Режим должен быть w или a")
+        return
+
+    if output_format not in ("raw", "conv"):
+        error("Формат должен быть raw или conv")
+        return
+
+    try:
+        samples, max_value, framerate = read_wav_samples(input_path)
+
+        if output_format == "raw":
+            signal = [sample / max_value for sample in samples]
+        else:
+            signal = [round(sample) for sample in samples]
+
+        with open(output_path, mode, encoding="utf-8") as file:
+            file.write("\n".join(map(str, signal)) + "\n")
+
+        success(f"Сигнал сохранён: {output_path}")
+        info(f"Исходный файл: {input_path}")
+        info(f"Частота дискретизации: {framerate} Гц")
+        info(f"Количество отсчётов: {len(signal)}")
+        info(f"Длительность: {len(signal) / framerate * 1000:.3f} ms")
+        info(f"Формат: {output_format.upper()}")
+
+    except (wave.Error, OSError, ValueError, struct.error) as exc:
+        error(str(exc))
 
 def parse_number(value:str) -> int|float:
     try:
@@ -149,6 +224,10 @@ def settings_menu(settings:dict) -> None:
 
             try:
                 value = int(com[1]) if action in ("count", "rate") else parse_number(com[1])
+                if action == "count" and value < 0:
+                    raise ValueError("count must be non-negative")
+                if action == "rate" and value <= 0:
+                    raise ValueError("rate must be positive")
                 settings[action] = value
                 success(f"{action} = {value}")
 
@@ -210,18 +289,22 @@ def show_help() -> None:
         "  phase 45.5                Начальная фаза",
         "  amplitude 2000            Амплитуда",
         "  rate 48000                Частота дискретизации",
-        "  freq 1000                Частота сигнала",
+        "  freq 1000                 Частота сигнала",
+        "  offset 2000               Смещение сигнала",
         "  reset                     Сбросить настройки",
         "  back                      Вернуться в меню",
         "",
-        style("CONSTRUCTOR", "1;33"),
+         style("CONSTRUCTOR", "1;33"),
         "  add count=500 freq=440    Добавить участок",
-        "  add amplitude=1500        Изменить амплитуду участка",
+        "  edit 1 amplitude=1500     Изменить участок #1",
         "  list                      Список участков",
         "  remove 1                  Удалить участок",
         "  clear                     Очистить конструкцию",
-        "  build FILE w|a FORMAT       Собрать сигнал",
+        "  build FILE w|a FORMAT     Собрать сигнал",
         "  back                      Выйти из конструктора",
+        "",
+        style("AUDIO CONVERTER", "1;33"),
+        "  audio IN.wav OUT.txt w|a raw|conv   WAV → сигнал",
         "",
         style("OUTPUT FORMATS", "1;33"),
         "  raw                       Сохранение float",
@@ -241,10 +324,10 @@ def parse_arguments(arguments:list[str]) -> dict:
         if not separator or not key or not value:
             raise ValueError(f"Некорректный аргумент: {argument}")
 
-        if key not in ("count", "amplitude", "freq"):
+        if key not in ("count", "amplitude", "freq", "phase", "offset"):
             raise ValueError(f"Недопустимый параметр участка: {key}")
 
-        result[key] = parse_number(value)
+        result[key] = int(value) if key == "count" else parse_number(value)
 
     return result
 
@@ -255,15 +338,15 @@ def construct_menu(settings:dict) -> None:
 
     while True:
         content = [
-            "Команды: add | list | remove | clear | build | back",
+            "Команды: add | edit | list | remove | clear | build | back",
             "",
             "Участки:"
         ]
 
         if construction:
             content.extend(
-                f"  #{index} | N={segment['count']} | "
-                f"F={segment['freq']} Hz | A={segment['amplitude']} | D={segment['count'] / segment['rate'] * 1000:.3f} ms"
+                f"  #{index} | N={segment['count']} F={segment['freq']}Hz "
+                f"A={segment['amplitude']} off={segment['offset']}"
                 for index, segment in enumerate(construction, 1)
             )
         else:
@@ -296,8 +379,8 @@ def construct_menu(settings:dict) -> None:
 
                 construction.append(segment)
                 success(f"Участок #{len(construction)} добавлен")
-
-            except (ValueError, OverflowError) as exc:
+                
+            except (TypeError, ValueError, OverflowError) as exc:
                 error(str(exc))
 
         elif action == "list":
@@ -315,6 +398,35 @@ def construct_menu(settings:dict) -> None:
                 success("Участок удалён")
             else:
                 error("Участок не найден")
+        elif action == "edit":
+            if len(com) < 3 or not com[1].isdigit():
+                error("Использование: edit <номер> key=value [...]")
+                continue
+
+            index = int(com[1]) - 1
+
+            if not 0 <= index < len(construction):
+                error("Участок не найден")
+                continue
+
+            try:
+                updated = construction[index].copy()
+                updated.update(parse_arguments(com[2:]))
+
+                missing = check_settings(updated)
+
+                if missing:
+                    error("Не заданы параметры: " + ", ".join(missing))
+                    continue
+
+                harmgen(**updated)
+
+                construction[index] = updated
+                success(f"Участок #{index + 1} обновлён")
+
+            except (TypeError, ValueError, OverflowError) as exc:
+                error(str(exc))
+
 
         elif action == "clear":
             construction.clear()
@@ -351,7 +463,8 @@ def construct_menu(settings:dict) -> None:
                         phase=current_phase,
                         amplitude=segment["amplitude"],
                         rate=segment["rate"],
-                        freq=segment["freq"]
+                        freq=segment["freq"],
+                        offset=segment["offset"],
                     )
 
                     signal.extend(part)
@@ -374,8 +487,8 @@ def construct_menu(settings:dict) -> None:
                 info(f"Всего отсчётов: {len(signal)}")
                 info(f"Формат: {output_format.upper()}")
                 info(f"Режим: {mode}")
-
-            except (ValueError, OSError, OverflowError) as exc:
+                
+            except (TypeError, ValueError, OSError, OverflowError) as exc: 
                 error(str(exc))
 
         else:
@@ -394,6 +507,7 @@ def main() -> int:
             "  [2] generate    Генерация сигнала",
             "  [3] construct   Конструктор сигналов",
             "  [4] help        Справка",
+            "  [5] audio       Конвертация WAV в сигнал",
             "  [0] quit        Выход"
         ]
 
@@ -427,6 +541,14 @@ def main() -> int:
                 continue
 
             generate_file(settings, filename, mode, output_format)
+            input("Нажмите Enter для продолжения...")
+        elif action in ("audio", "5"):
+            if len(com) != 5:
+                error("Использование: audio INPUT.wav OUTPUT.txt w|a raw|conv")
+                input("Нажмите Enter...")
+                continue
+
+            audio_to_signal(com[1], com[2], com[3].lower(), com[4].lower())
             input("Нажмите Enter для продолжения...")
 
         elif action in ("construct", "3"):
