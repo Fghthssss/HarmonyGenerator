@@ -1,3 +1,4 @@
+import json
 import math
 import struct
 import sys
@@ -52,6 +53,7 @@ HAS_PLOT = np is not None and plt is not None
 REQUIRED = ("count", "phase", "amplitude", "rate", "freq", "offset")
 DEFAULT_PLAY_RATE = 48000
 MAX_BUFFER_SECONDS = 60
+SCENARIOS_FILE = "scenarios.json"
 
 LABELS = {
     "count": "count: Количество отсчётов",
@@ -540,53 +542,65 @@ def play_stream(settings, block=4096):
         return False
 
 
-def build_with_segments(construction):
+def build_with_segments(construction, sum_signals=False):
     signal = []
     segments = []
     phase = construction[0]["phase"]
     rate = int(construction[0]["rate"])
 
+    if sum_signals and any(int(seg["rate"]) != rate for seg in construction):
+        raise ValueError("Для суммирования у всех участков должна совпадать rate")
+
     for i, seg in enumerate(construction, 1):
-        start = len(signal)
+        start = 0 if sum_signals else len(signal)
         part = harmgen(
             count=seg["count"],
-            phase=phase,
+            phase=seg["phase"] if sum_signals else phase,
             amplitude=seg["amplitude"],
             rate=seg["rate"],
             freq=seg["freq"],
             offset=seg["offset"],
         )
-        signal.extend(part)
-        segments.append((start, len(signal),
+        if sum_signals:
+            if len(part) > len(signal):
+                signal.extend([0.0] * (len(part) - len(signal)))
+            for sample_index, value in enumerate(part):
+                signal[sample_index] += value
+        else:
+            signal.extend(part)
+        segments.append((start, start + len(part),
                          f"#{i} N={seg['count']} F={seg['freq']}Hz"))
 
-        phase = math.degrees(math.remainder(
-            math.radians(phase)
-            + math.tau * seg["freq"] * seg["count"] / seg["rate"],
-            math.tau,
-        ))
+        if not sum_signals:
+            phase = math.degrees(math.remainder(
+                math.radians(phase)
+                + math.tau * seg["freq"] * seg["count"] / seg["rate"],
+                math.tau,
+            ))
 
     return signal, segments, rate
 
 
-def graph_construction(construction):
+def graph_construction(construction, sum_signals=False):
     if not construction:
         error("Нет участков")
         return False
-    signal, segments, rate = build_with_segments(construction)
+    signal, segments, rate = build_with_segments(construction, sum_signals)
     return plot_signal(signal, rate,
-                       title=f"Конструкция ({len(construction)} участков)",
+                       title=f"{'Сумма' if sum_signals else 'Конструкция'} "
+                             f"({len(construction)} участков)",
                        segments=segments)
 
 
-def play_construction(construction):
+def play_construction(construction, sum_signals=False):
     if not construction:
         error("Нет участков")
         return False
-    signal, segments, rate = build_with_segments(construction)
+    signal, segments, rate = build_with_segments(construction, sum_signals)
     return play_with_plot(
         signal, 32768.0, rate,
-        title=f"Конструкция ({len(construction)} участков)",
+        title=f"{'Сумма' if sum_signals else 'Конструкция'} "
+              f"({len(construction)} участков)",
         segments=segments,
     )
 
@@ -604,6 +618,8 @@ def parse_setting(key, value):
         raise ValueError("count must be non-negative")
     if key == "rate" and number <= 0:
         raise ValueError("rate must be positive")
+    if not math.isfinite(number):
+        raise ValueError(f"{key} must be finite")
     return number
 
 
@@ -762,6 +778,7 @@ def show_help():
         "  play FILE [RATE]          Прослушать файл (с бегущим плейхедом)",
         "  graph FILE [RATE]         Показать график файла сигнала",
         "  construct                 Конструктор сигналов",
+        "  scenarios                 Управление сценариями параметров",
         "  help                      Справка",
         "  quit                      Выход",
         "",
@@ -777,16 +794,26 @@ def show_help():
         "",
         style("CONSTRUCTOR", "1;33"),
         "  add count=500 freq=440    Добавить участок",
+        "  script bit10             Добавить участок из сценария bit10",
         "  edit 1 amplitude=1500     Изменить участок #1",
         "  list                      Список участков",
         "  remove 1                  Удалить участок",
         "  clear                     Очистить конструкцию",
+        "  sum                       Суммировать участки (наложить волны)",
+        "  concat                    Вернуться к последовательной сборке",
         "  graph                     Показать все участки одним графиком",
         "  graph FILE [RATE]         Показать график файла",
         "  play                      Прослушать конструкцию (с плейхедом)",
         "  play FILE [RATE]          Прослушать файл",
         "  build FILE w|a FORMAT     Собрать сигнал",
         "  back                      Выйти из конструктора",
+        "",
+        style("SCENARIOS", "1;33"),
+        "  add bit10 count=1000 freq=10   Создать сценарий параметров",
+        "  edit bit10 amplitude=2         Изменить параметры сценария",
+        "  list                           Показать сценарии",
+        "  remove bit10                   Удалить сценарий",
+        "  В конструкторе: script bit10   Добавить участок по сценарию",
         "",
         style("AUDIO CONVERTER", "1;33"),
         "  audio IN.wav OUT.txt w|a raw|conv [RATE]   WAV → сигнал",
@@ -831,20 +858,122 @@ def parse_arguments(arguments):
         key, separator, value = argument.partition("=")
         if not separator or not key or not value:
             raise ValueError(f"Некорректный аргумент: {argument}")
-        if key not in ("count", "amplitude", "freq", "phase", "offset"):
+        if key not in REQUIRED:
             raise ValueError(f"Недопустимый параметр участка: {key}")
-        result[key] = int(value) if key == "count" else parse_number(value)
+        result[key] = parse_setting(key, value)
     return result
 
 
-def construct_menu(settings):
+def load_scenarios():
+    try:
+        with open(SCENARIOS_FILE, "r", encoding="utf-8") as file:
+            scenarios = json.load(file)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(scenarios, dict):
+        raise ValueError(f"Некорректный формат файла {SCENARIOS_FILE}")
+
+    validated = {}
+    for name, parameters in scenarios.items():
+        if (not isinstance(name, str) or not name.isidentifier()
+                or not isinstance(parameters, dict) or not parameters):
+            raise ValueError(f"Некорректный сценарий в {SCENARIOS_FILE}: {name}")
+        if any(key not in REQUIRED for key in parameters):
+            raise ValueError(f"Недопустимый параметр сценария {name}")
+        validated[name] = {
+            key: parse_setting(key, str(value))
+            for key, value in parameters.items()
+        }
+    return validated
+
+
+def save_scenarios(scenarios):
+    with open(SCENARIOS_FILE, "w", encoding="utf-8") as file:
+        json.dump(scenarios, file, ensure_ascii=False, indent=2)
+        file.write("\n")
+
+
+def scenario_menu(scenarios):
+    while True:
+        content = [
+            "Команды: add NAME key=value [...] | edit NAME key=value [...]",
+            "         list | remove NAME | back",
+            "",
+            "Сценарии:",
+        ]
+        if scenarios:
+            content.extend(
+                f"  {name}: " + " ".join(
+                    f"{key}={value}" for key, value in parameters.items()
+                )
+                for name, parameters in sorted(scenarios.items())
+            )
+        else:
+            content.append("  Список пуст")
+        draw_screen("SIGNAL SCENARIOS", content)
+
+        com = read_command("scenarios")
+        if not com:
+            continue
+        action = com[0].lower()
+        if action in ("back", "menu", "0"):
+            return
+        if action == "list":
+            continue
+        if action == "remove":
+            if len(com) != 2 or com[1] not in scenarios:
+                error("Использование: remove <имя существующего сценария>")
+                continue
+            updated = scenarios.copy()
+            del updated[com[1]]
+            try:
+                save_scenarios(updated)
+            except OSError as exc:
+                error(f"Не удалось сохранить сценарии: {exc}")
+                continue
+            scenarios.clear()
+            scenarios.update(updated)
+            success(f"Сценарий {com[1]} удалён")
+            continue
+        if action not in ("add", "edit") or len(com) < 3:
+            error("Использование: add|edit <имя> key=value [...]")
+            continue
+
+        name = com[1]
+        if not name.isidentifier():
+            error("Имя сценария должно быть идентификатором (например, bit10)")
+            continue
+        if action == "add" and name in scenarios:
+            error(f"Сценарий {name} уже существует")
+            continue
+        if action == "edit" and name not in scenarios:
+            error(f"Сценарий {name} не найден")
+            continue
+        try:
+            parameters = scenarios.get(name, {}).copy()
+            parameters.update(parse_arguments(com[2:]))
+            updated = scenarios.copy()
+            updated[name] = parameters
+            save_scenarios(updated)
+        except (ValueError, OSError) as exc:
+            error(f"Не удалось обновить сценарий: {exc}")
+            continue
+        scenarios.clear()
+        scenarios.update(updated)
+        success(f"Сценарий {name} сохранён")
+
+
+def construct_menu(settings, scenarios):
     construction = []
     base_settings = settings.copy()
+    sum_signals = False
 
     while True:
         content = [
-            "Команды: add | edit | list | remove | clear | "
+            "Команды: add | script NAME | edit | list | remove | clear | "
+            "sum | concat | "
             "graph | play | build | back",
+            f"Режим сборки: {'суммирование' if sum_signals else 'последовательно'}",
             "",
             "Участки:",
         ]
@@ -877,6 +1006,33 @@ def construct_menu(settings):
                 success(f"Участок #{len(construction)} добавлен")
             except (TypeError, ValueError, OverflowError) as exc:
                 error(str(exc))
+
+        elif action == "script":
+            if len(com) < 2:
+                error("Использование: script <имя> [key=value ...]")
+                continue
+            name = com[1]
+            if name not in scenarios:
+                error(f"Сценарий {name} не найден")
+                continue
+            try:
+                segment = base_settings.copy()
+                segment.update(scenarios[name])
+                segment.update(parse_arguments(com[2:]))
+                require_settings(segment)
+                harmgen(**segment)
+                construction.append(segment)
+                success(f"Сценарий {name} добавлен как участок #{len(construction)}")
+            except (TypeError, ValueError, OverflowError) as exc:
+                error(str(exc))
+
+        elif action == "sum":
+            sum_signals = True
+            success("Участки будут суммироваться с начала сигнала")
+
+        elif action in ("concat", "sequence"):
+            sum_signals = False
+            success("Включена последовательная сборка участков")
 
         elif action == "list":
             continue
@@ -929,7 +1085,7 @@ def construct_menu(settings):
                     error("Нет участков для визуализации")
                     continue
                 try:
-                    graph_construction(construction)
+                    graph_construction(construction, sum_signals)
                 except (ValueError, OSError) as exc:
                     error(str(exc))
 
@@ -948,7 +1104,7 @@ def construct_menu(settings):
                     error("Нет участков для прослушивания")
                     continue
                 try:
-                    play_construction(construction)
+                    play_construction(construction, sum_signals)
                 except (ValueError, OSError) as exc:
                     error(str(exc))
 
@@ -961,7 +1117,7 @@ def construct_menu(settings):
                 error("Нет участков для сборки")
                 continue
             try:
-                signal, _, _ = build_with_segments(construction)
+                signal, _, _ = build_with_segments(construction, sum_signals)
                 save_signal(filename, signal, mode, output_format)
                 success(f"Сигнал сохранён: {filename}")
                 info(f"Участков: {len(construction)}")
@@ -977,6 +1133,11 @@ def construct_menu(settings):
 
 def main():
     settings = dict.fromkeys(REQUIRED)
+    try:
+        scenarios = load_scenarios()
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        error(f"Не удалось загрузить {SCENARIOS_FILE}: {exc}")
+        return 1
 
     while True:
         content = [
@@ -986,10 +1147,11 @@ def main():
             "  [1] settings    Настройки",
             "  [2] generate    Генерация сигнала",
             "  [3] construct   Конструктор сигналов",
-            "  [4] help        Справка",
-            "  [5] audio       Конвертация WAV/MP3 в сигнал",
-            "  [6] play        Прослушать файл (play FILE [RATE])",
-            "  [7] graph       Показать график файла (graph FILE [RATE])",
+            "  [4] scenarios   Сценарии параметров",
+            "  [5] help        Справка",
+            "  [6] audio       Конвертация WAV/MP3 в сигнал",
+            "  [7] play        Прослушать файл (play FILE [RATE])",
+            "  [8] graph       Показать график файла (graph FILE [RATE])",
             "  [0] quit        Выход",
         ]
         draw_screen("HARMONIC SIGNAL GENERATOR", content)
@@ -1019,7 +1181,10 @@ def main():
             generate_file(settings, filename, mode, output_format)
             input("Нажмите Enter для продолжения...")
 
-        elif action in ("audio", "5"):
+        elif action in ("scenarios", "scenario", "script", "4"):
+            scenario_menu(scenarios)
+
+        elif action in ("audio", "6"):
             if len(com) not in (5, 6):
                 error("Использование: audio INPUT OUTPUT w|a raw|conv [RATE]")
                 input("Нажмите Enter...")
@@ -1047,9 +1212,9 @@ def main():
             input("Нажмите Enter для продолжения...")
 
         elif action in ("construct", "3"):
-            construct_menu(settings)
+            construct_menu(settings, scenarios)
 
-        elif action in ("play", "6"):
+        elif action in ("play", "7"):
             if len(com) >= 2:
                 explicit = None
                 if len(com) >= 3:
@@ -1079,7 +1244,7 @@ def main():
                     error(str(exc))
             input("Нажмите Enter для продолжения...")
 
-        elif action in ("graph", "7"):
+        elif action in ("graph", "8"):
             if len(com) < 2:
                 error("Использование: graph FILE [RATE]")
                 input("Нажмите Enter...")
@@ -1095,7 +1260,7 @@ def main():
             cmd_graph_file(com[1], explicit, settings)
             input("Нажмите Enter для продолжения...")
 
-        elif action in ("help", "4"):
+        elif action in ("help", "5"):
             show_help()
 
         else:
